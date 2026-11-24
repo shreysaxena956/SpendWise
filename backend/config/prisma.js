@@ -21,7 +21,7 @@
 const dotenv = require('dotenv');
 dotenv.config();
 
-const useMock = process.env.USE_MOCK === 'true';
+const useMock = process.env.USE_MOCK === 'true' || !process.env.DATABASE_URL;
 
 let prisma;
 

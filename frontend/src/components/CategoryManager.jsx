@@ -8,21 +8,29 @@ import React, { useState } from 'react';
  * Allows the user to:
  * 1. View all available income and expense categories.
  * 2. Filter categories by type (All, Expense, Income).
- * 3. Add a new custom category.
+ * 3. Add a new custom category with validation.
  * 4. Edit an existing category (name, type).
  * 5. Delete a category with automatic orphan transaction re-assignment
  *    to the default 'Uncategorised' category.
  * ============================================================================
  */
+const DEFAULT_CATEGORY_NAMES = new Set(['uncategorised', 'uncategorised income']);
+
 export default function CategoryManager({
   categories = [],
+  transactions = [],
   onAddCategory,
   onUpdateCategory,
   onDeleteCategory,
-  isLoading = false
+  onCategoriesChanged,
+  isLoading = false,
+  showNotification
 }) {
   // Filter pill state: 'All' | 'Expense' | 'Income'
   const [typeFilter, setTypeFilter] = useState('All');
+
+  // Search within categories
+  const [searchQuery, setSearchQuery] = useState('');
 
   // Modal states
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
@@ -33,12 +41,41 @@ export default function CategoryManager({
   const [nameInput, setNameInput] = useState('');
   const [typeInput, setTypeInput] = useState('Expense');
   const [formError, setFormError] = useState('');
+  const [deleteError, setDeleteError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // Filtered categories according to current pill
+  // Map transaction count by category
+  const transactionCounts = React.useMemo(() => {
+    const counts = {};
+    for (const tx of transactions) {
+      if (tx.categoryId) {
+        counts[tx.categoryId] = (counts[tx.categoryId] || 0) + 1;
+      } else if (tx.category) {
+        const catNameLower = typeof tx.category === 'string' ? tx.category.toLowerCase() : '';
+        counts[catNameLower] = (counts[catNameLower] || 0) + 1;
+      }
+    }
+    return counts;
+  }, [transactions]);
+
+  const getTxCountForCategory = (cat) => {
+    return transactionCounts[cat.id] || transactionCounts[cat.name.toLowerCase()] || 0;
+  };
+
+  // Filtered categories according to current pill and search query
   const filteredCategories = categories.filter((cat) => {
-    if (typeFilter === 'All') return true;
-    return cat.type && cat.type.toLowerCase() === typeFilter.toLowerCase();
+    // 1. Type filter
+    if (typeFilter !== 'All') {
+      if (!cat.type || cat.type.toLowerCase() !== typeFilter.toLowerCase()) {
+        return false;
+      }
+    }
+    // 2. Search query
+    if (searchQuery.trim()) {
+      const q = searchQuery.trim().toLowerCase();
+      return cat.name.toLowerCase().includes(q);
+    }
+    return true;
   });
 
   // Category counts
@@ -48,7 +85,8 @@ export default function CategoryManager({
   // Open Add Modal
   const openAddModal = () => {
     setNameInput('');
-    setTypeInput('Expense');
+    // Default the type input to the active filter if selected, otherwise 'Expense'
+    setTypeInput(typeFilter === 'Income' ? 'Income' : 'Expense');
     setFormError('');
     setIsAddModalOpen(true);
   };
@@ -61,31 +99,53 @@ export default function CategoryManager({
     setFormError('');
   };
 
+  // Open Delete Modal
+  const openDeleteModal = (cat) => {
+    setDeletingCategory(cat);
+    setDeleteError('');
+  };
+
   // Handle Add Category Submission
   const handleAddSubmit = async (e) => {
     e.preventDefault();
     const trimmed = nameInput.trim();
 
     if (!trimmed) {
-      setFormError('Category name is required.');
+      setFormError('Category name is required and cannot be empty.');
       return;
     }
 
-    // Check duplicate locally
+    if (trimmed.length > 50) {
+      setFormError('Category name cannot exceed 50 characters.');
+      return;
+    }
+
+    // Check duplicate locally (case-insensitive)
     const duplicate = categories.some(
       (c) => c.name.toLowerCase() === trimmed.toLowerCase()
     );
     if (duplicate) {
-      setFormError(`Category '${trimmed}' already exists.`);
+      setFormError(`Category '${trimmed}' already exists. Please choose a different name.`);
       return;
     }
 
     setIsSubmitting(true);
     setFormError('');
     try {
-      await onAddCategory({ name: trimmed, type: typeInput });
+      if (onAddCategory) {
+        await onAddCategory({ name: trimmed, type: typeInput });
+      }
       setIsAddModalOpen(false);
       setNameInput('');
+
+      // If user was viewing a different type filter, switch to 'All' or the added type so it's visible
+      if (typeFilter !== 'All' && typeFilter.toLowerCase() !== typeInput.toLowerCase()) {
+        setTypeFilter(typeInput);
+      }
+
+      if (onCategoriesChanged) {
+        onCategoriesChanged();
+      }
     } catch (err) {
       setFormError(err.message || 'Failed to create category.');
     } finally {
@@ -103,6 +163,11 @@ export default function CategoryManager({
       return;
     }
 
+    if (trimmed.length > 50) {
+      setFormError('Category name cannot exceed 50 characters.');
+      return;
+    }
+
     // Check duplicate locally (excluding current category)
     const duplicate = categories.some(
       (c) =>
@@ -117,11 +182,16 @@ export default function CategoryManager({
     setIsSubmitting(true);
     setFormError('');
     try {
-      await onUpdateCategory(editingCategory.id, {
-        name: trimmed,
-        type: typeInput
-      });
+      if (onUpdateCategory) {
+        await onUpdateCategory(editingCategory.id, {
+          name: trimmed,
+          type: typeInput
+        });
+      }
       setEditingCategory(null);
+      if (onCategoriesChanged) {
+        onCategoriesChanged();
+      }
     } catch (err) {
       setFormError(err.message || 'Failed to update category.');
     } finally {
@@ -133,11 +203,17 @@ export default function CategoryManager({
   const handleDeleteConfirm = async () => {
     if (!deletingCategory) return;
     setIsSubmitting(true);
+    setDeleteError('');
     try {
-      await onDeleteCategory(deletingCategory.id);
+      if (onDeleteCategory) {
+        await onDeleteCategory(deletingCategory.id);
+      }
       setDeletingCategory(null);
+      if (onCategoriesChanged) {
+        onCategoriesChanged();
+      }
     } catch (err) {
-      alert(err.message || 'Failed to delete category.');
+      setDeleteError(err.message || 'Failed to delete category.');
     } finally {
       setIsSubmitting(false);
     }
@@ -145,7 +221,7 @@ export default function CategoryManager({
 
   return (
     <div className="category-manager-container">
-      {/* Top Header & Actions */}
+      {/* Top Header & Actions Card */}
       <div className="card" style={{ marginBottom: 20 }}>
         <div className="card-header">
           <div>
@@ -160,13 +236,15 @@ export default function CategoryManager({
             type="button"
             className="btn btn-primary"
             onClick={openAddModal}
+            id="btn-add-category"
           >
             <span>+</span> Add Category
           </button>
         </div>
 
-        {/* Filter Pills and Summary Badges */}
+        {/* Filter Toolbar */}
         <div className="filters-toolbar" style={{ borderTop: '1px solid var(--gray-200)', paddingTop: 16 }}>
+          {/* Type Filter Pills */}
           <div className="type-pills">
             <button
               type="button"
@@ -191,13 +269,33 @@ export default function CategoryManager({
             </button>
           </div>
 
-          <div style={{ fontSize: 12, color: 'var(--gray-500)', fontWeight: 500 }}>
-            Showing {filteredCategories.length} categories
+          {/* Quick Search Box */}
+          <div className="search-box" style={{ maxWidth: 260 }}>
+            <span className="search-icon">🔍</span>
+            <input
+              type="text"
+              placeholder="Search categories..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--gray-400)' }}
+              >
+                ✕
+              </button>
+            )}
+          </div>
+
+          <div style={{ fontSize: 12, color: 'var(--gray-500)', fontWeight: 500, marginLeft: 'auto' }}>
+            Showing {filteredCategories.length} of {categories.length} categories
           </div>
         </div>
       </div>
 
-      {/* Categories Grid List */}
+      {/* Categories Table Card */}
       <div className="card">
         {isLoading ? (
           <div className="empty-state">
@@ -209,7 +307,19 @@ export default function CategoryManager({
           <div className="empty-state">
             <div className="empty-state-icon">🏷️</div>
             <h3>No Categories Found</h3>
-            <p>There are no categories for the selected filter. Click "Add Category" to create one!</p>
+            <p>
+              {searchQuery
+                ? `No categories matching "${searchQuery}".`
+                : 'There are no categories for the selected filter.'}
+            </p>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              onClick={openAddModal}
+              style={{ marginTop: 12 }}
+            >
+              + Add New Category
+            </button>
           </div>
         ) : (
           <div className="table-wrapper">
@@ -218,16 +328,17 @@ export default function CategoryManager({
                 <tr>
                   <th style={{ width: 80 }}>ID</th>
                   <th>Category Name</th>
-                  <th>Type</th>
-                  <th>Role</th>
-                  <th style={{ textAlign: 'center', width: 180 }}>Actions</th>
+                  <th style={{ width: 140 }}>Classification</th>
+                  <th style={{ width: 140 }}>Usage</th>
+                  <th style={{ width: 150 }}>Role</th>
+                  <th style={{ textAlign: 'center', width: 160 }}>Actions</th>
                 </tr>
               </thead>
               <tbody>
                 {filteredCategories.map((cat) => {
-                  const isUncategorised =
-                    cat.name.toLowerCase() === 'uncategorised';
+                  const isDefault = DEFAULT_CATEGORY_NAMES.has(cat.name.toLowerCase());
                   const isIncome = cat.type === 'Income';
+                  const txCount = getTxCountForCategory(cat);
 
                   return (
                     <tr key={cat.id}>
@@ -238,13 +349,9 @@ export default function CategoryManager({
 
                       {/* Name */}
                       <td>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                           <span style={{ fontSize: 18 }}>
-                            {isUncategorised
-                              ? '📁'
-                              : isIncome
-                              ? '💵'
-                              : '🛒'}
+                            {isDefault ? '📁' : isIncome ? '💵' : '🛒'}
                           </span>
                           <span style={{ fontWeight: 600, color: 'var(--gray-900)' }}>
                             {cat.name}
@@ -252,7 +359,7 @@ export default function CategoryManager({
                         </div>
                       </td>
 
-                      {/* Type Badge */}
+                      {/* Classification Badge */}
                       <td>
                         <span
                           className={`badge ${
@@ -263,18 +370,26 @@ export default function CategoryManager({
                         </span>
                       </td>
 
+                      {/* Usage */}
+                      <td>
+                        <span style={{ fontSize: 13, color: txCount > 0 ? 'var(--gray-700)' : 'var(--gray-400)' }}>
+                          {txCount} {txCount === 1 ? 'transaction' : 'transactions'}
+                        </span>
+                      </td>
+
                       {/* Role */}
                       <td>
-                        {isUncategorised ? (
+                        {isDefault ? (
                           <span
                             style={{
                               fontSize: 11,
                               fontWeight: 700,
-                              padding: '2px 8px',
+                              padding: '3px 8px',
                               borderRadius: 4,
                               background: '#e0e7ff',
                               color: '#3730a3',
-                              textTransform: 'uppercase'
+                              textTransform: 'uppercase',
+                              letterSpacing: '0.5px'
                             }}
                           >
                             Default Fallback
@@ -293,11 +408,11 @@ export default function CategoryManager({
                             type="button"
                             className="btn-icon"
                             onClick={() => openEditModal(cat)}
-                            title="Edit Category"
-                            disabled={isUncategorised}
+                            title={isDefault ? 'Default category name cannot be edited' : 'Edit Category'}
+                            disabled={isDefault}
                             style={{
-                              opacity: isUncategorised ? 0.4 : 1,
-                              cursor: isUncategorised ? 'not-allowed' : 'pointer'
+                              opacity: isDefault ? 0.35 : 1,
+                              cursor: isDefault ? 'not-allowed' : 'pointer'
                             }}
                           >
                             ✏️ Edit
@@ -306,16 +421,16 @@ export default function CategoryManager({
                           <button
                             type="button"
                             className="btn-icon delete"
-                            onClick={() => setDeletingCategory(cat)}
+                            onClick={() => openDeleteModal(cat)}
                             title={
-                              isUncategorised
-                                ? 'The default Uncategorised category cannot be deleted'
+                              isDefault
+                                ? 'The default fallback category cannot be deleted'
                                 : 'Delete Category'
                             }
-                            disabled={isUncategorised}
+                            disabled={isDefault}
                             style={{
-                              opacity: isUncategorised ? 0.4 : 1,
-                              cursor: isUncategorised ? 'not-allowed' : 'pointer'
+                              opacity: isDefault ? 0.35 : 1,
+                              cursor: isDefault ? 'not-allowed' : 'pointer'
                             }}
                           >
                             🗑️ Delete
@@ -335,23 +450,23 @@ export default function CategoryManager({
       {/* 1. ADD CATEGORY MODAL */}
       {/* ===================================================================== */}
       {isAddModalOpen && (
-        <div className="modal-overlay" onClick={() => setIsAddModalOpen(false)}>
+        <div className="modal-backdrop" onClick={() => !isSubmitting && setIsAddModalOpen(false)}>
           <div
-            className="modal-container"
-            style={{ maxWidth: 450 }}
+            className="modal-dialog"
+            style={{ maxWidth: 460 }}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="modal-header">
-              <div className="modal-title">
-                <span className="modal-icon">🏷️</span>
-                <h3>Add New Category</h3>
-              </div>
+              <h2>
+                <span style={{ color: 'var(--primary)' }}>🏷️</span> Add New Category
+              </h2>
               <button
                 type="button"
                 className="modal-close-btn"
-                onClick={() => setIsAddModalOpen(false)}
+                onClick={() => !isSubmitting && setIsAddModalOpen(false)}
+                aria-label="Close"
               >
-                ✕
+                &times;
               </button>
             </div>
 
@@ -363,88 +478,100 @@ export default function CategoryManager({
                       padding: '10px 14px',
                       background: '#fef2f2',
                       border: '1px solid #fecaca',
-                      borderRadius: 6,
-                      color: '#b91c1c',
+                      borderRadius: 'var(--radius-sm, 6px)',
+                      color: 'var(--danger-700, #b91c1c)',
                       fontSize: 13,
-                      marginBottom: 16
+                      marginBottom: 16,
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8
                     }}
                   >
-                    ⚠️ {formError}
+                    <span>⚠️</span>
+                    <span>{formError}</span>
                   </div>
                 )}
 
                 <div className="form-group">
-                  <label className="form-label" htmlFor="cat-name">
-                    Category Name <span className="required-star">*</span>
+                  <label className="form-label" htmlFor="new-cat-name">
+                    Category Name <span className="required">*</span>
                   </label>
                   <input
-                    id="cat-name"
+                    id="new-cat-name"
                     type="text"
-                    className="form-control"
-                    placeholder="e.g. Gym, Books, Investments"
+                    className="form-input"
+                    placeholder="e.g. Gym & Sports, Books, Utilities"
                     value={nameInput}
-                    onChange={(e) => setNameInput(e.target.value)}
+                    onChange={(e) => {
+                      setNameInput(e.target.value);
+                      if (formError) setFormError('');
+                    }}
                     autoFocus
+                    disabled={isSubmitting}
                   />
                 </div>
 
-                <div className="form-group">
+                <div className="form-group" style={{ marginTop: 16 }}>
                   <label className="form-label">Category Classification</label>
-                  <div style={{ display: 'flex', gap: 12 }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
                     <label
                       style={{
-                        flex: 1,
-                        padding: '10px 14px',
+                        padding: '12px 14px',
                         border: `2px solid ${
                           typeInput === 'Expense'
                             ? 'var(--danger-500, #ef4444)'
                             : 'var(--gray-200)'
                         }`,
-                        borderRadius: 8,
-                        cursor: 'pointer',
+                        borderRadius: 'var(--radius-md, 10px)',
+                        cursor: isSubmitting ? 'not-allowed' : 'pointer',
                         display: 'flex',
                         alignItems: 'center',
                         gap: 8,
-                        background:
-                          typeInput === 'Expense' ? '#fef2f2' : 'transparent'
+                        background: typeInput === 'Expense' ? '#fef2f2' : 'transparent',
+                        transition: 'all 0.15s ease'
                       }}
                     >
                       <input
                         type="radio"
-                        name="cat-type"
+                        name="add-cat-type"
                         value="Expense"
                         checked={typeInput === 'Expense'}
                         onChange={() => setTypeInput('Expense')}
+                        disabled={isSubmitting}
                       />
-                      <span style={{ fontWeight: 600 }}>🛒 Expense</span>
+                      <span style={{ fontWeight: 600, color: typeInput === 'Expense' ? '#b91c1c' : 'var(--gray-700)' }}>
+                        🛒 Expense
+                      </span>
                     </label>
 
                     <label
                       style={{
-                        flex: 1,
-                        padding: '10px 14px',
+                        padding: '12px 14px',
                         border: `2px solid ${
                           typeInput === 'Income'
                             ? 'var(--success-500, #10b981)'
                             : 'var(--gray-200)'
                         }`,
-                        borderRadius: 8,
-                        cursor: 'pointer',
+                        borderRadius: 'var(--radius-md, 10px)',
+                        cursor: isSubmitting ? 'not-allowed' : 'pointer',
                         display: 'flex',
                         alignItems: 'center',
                         gap: 8,
-                        background:
-                          typeInput === 'Income' ? '#ecfdf5' : 'transparent'
+                        background: typeInput === 'Income' ? '#ecfdf5' : 'transparent',
+                        transition: 'all 0.15s ease'
                       }}
                     >
                       <input
                         type="radio"
-                        name="cat-type"
+                        name="add-cat-type"
                         value="Income"
                         checked={typeInput === 'Income'}
                         onChange={() => setTypeInput('Income')}
+                        disabled={isSubmitting}
                       />
-                      <span style={{ fontWeight: 600 }}>💵 Income</span>
+                      <span style={{ fontWeight: 600, color: typeInput === 'Income' ? '#047857' : 'var(--gray-700)' }}>
+                        💵 Income
+                      </span>
                     </label>
                   </div>
                 </div>
@@ -464,7 +591,7 @@ export default function CategoryManager({
                   className="btn btn-primary"
                   disabled={isSubmitting}
                 >
-                  {isSubmitting ? 'Creating...' : 'Create Category'}
+                  {isSubmitting ? 'Creating...' : '+ Create Category'}
                 </button>
               </div>
             </form>
@@ -476,23 +603,23 @@ export default function CategoryManager({
       {/* 2. EDIT CATEGORY MODAL */}
       {/* ===================================================================== */}
       {editingCategory && (
-        <div className="modal-overlay" onClick={() => setEditingCategory(null)}>
+        <div className="modal-backdrop" onClick={() => !isSubmitting && setEditingCategory(null)}>
           <div
-            className="modal-container"
-            style={{ maxWidth: 450 }}
+            className="modal-dialog"
+            style={{ maxWidth: 460 }}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="modal-header">
-              <div className="modal-title">
-                <span className="modal-icon">✏️</span>
-                <h3>Edit Category #{editingCategory.id}</h3>
-              </div>
+              <h2>
+                <span style={{ color: 'var(--primary)' }}>✏️</span> Edit Category #{editingCategory.id}
+              </h2>
               <button
                 type="button"
                 className="modal-close-btn"
-                onClick={() => setEditingCategory(null)}
+                onClick={() => !isSubmitting && setEditingCategory(null)}
+                aria-label="Close"
               >
-                ✕
+                &times;
               </button>
             </div>
 
@@ -504,49 +631,56 @@ export default function CategoryManager({
                       padding: '10px 14px',
                       background: '#fef2f2',
                       border: '1px solid #fecaca',
-                      borderRadius: 6,
-                      color: '#b91c1c',
+                      borderRadius: 'var(--radius-sm, 6px)',
+                      color: 'var(--danger-700, #b91c1c)',
                       fontSize: 13,
-                      marginBottom: 16
+                      marginBottom: 16,
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8
                     }}
                   >
-                    ⚠️ {formError}
+                    <span>⚠️</span>
+                    <span>{formError}</span>
                   </div>
                 )}
 
                 <div className="form-group">
                   <label className="form-label" htmlFor="edit-cat-name">
-                    Category Name <span className="required-star">*</span>
+                    Category Name <span className="required">*</span>
                   </label>
                   <input
                     id="edit-cat-name"
                     type="text"
-                    className="form-control"
+                    className="form-input"
                     value={nameInput}
-                    onChange={(e) => setNameInput(e.target.value)}
+                    onChange={(e) => {
+                      setNameInput(e.target.value);
+                      if (formError) setFormError('');
+                    }}
                     autoFocus
+                    disabled={isSubmitting}
                   />
                 </div>
 
-                <div className="form-group">
+                <div className="form-group" style={{ marginTop: 16 }}>
                   <label className="form-label">Category Classification</label>
-                  <div style={{ display: 'flex', gap: 12 }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
                     <label
                       style={{
-                        flex: 1,
-                        padding: '10px 14px',
+                        padding: '12px 14px',
                         border: `2px solid ${
                           typeInput === 'Expense'
                             ? 'var(--danger-500, #ef4444)'
                             : 'var(--gray-200)'
                         }`,
-                        borderRadius: 8,
-                        cursor: 'pointer',
+                        borderRadius: 'var(--radius-md, 10px)',
+                        cursor: isSubmitting ? 'not-allowed' : 'pointer',
                         display: 'flex',
                         alignItems: 'center',
                         gap: 8,
-                        background:
-                          typeInput === 'Expense' ? '#fef2f2' : 'transparent'
+                        background: typeInput === 'Expense' ? '#fef2f2' : 'transparent',
+                        transition: 'all 0.15s ease'
                       }}
                     >
                       <input
@@ -555,26 +689,28 @@ export default function CategoryManager({
                         value="Expense"
                         checked={typeInput === 'Expense'}
                         onChange={() => setTypeInput('Expense')}
+                        disabled={isSubmitting}
                       />
-                      <span style={{ fontWeight: 600 }}>🛒 Expense</span>
+                      <span style={{ fontWeight: 600, color: typeInput === 'Expense' ? '#b91c1c' : 'var(--gray-700)' }}>
+                        🛒 Expense
+                      </span>
                     </label>
 
                     <label
                       style={{
-                        flex: 1,
-                        padding: '10px 14px',
+                        padding: '12px 14px',
                         border: `2px solid ${
                           typeInput === 'Income'
                             ? 'var(--success-500, #10b981)'
                             : 'var(--gray-200)'
                         }`,
-                        borderRadius: 8,
-                        cursor: 'pointer',
+                        borderRadius: 'var(--radius-md, 10px)',
+                        cursor: isSubmitting ? 'not-allowed' : 'pointer',
                         display: 'flex',
                         alignItems: 'center',
                         gap: 8,
-                        background:
-                          typeInput === 'Income' ? '#ecfdf5' : 'transparent'
+                        background: typeInput === 'Income' ? '#ecfdf5' : 'transparent',
+                        transition: 'all 0.15s ease'
                       }}
                     >
                       <input
@@ -583,8 +719,11 @@ export default function CategoryManager({
                         value="Income"
                         checked={typeInput === 'Income'}
                         onChange={() => setTypeInput('Income')}
+                        disabled={isSubmitting}
                       />
-                      <span style={{ fontWeight: 600 }}>💵 Income</span>
+                      <span style={{ fontWeight: 600, color: typeInput === 'Income' ? '#047857' : 'var(--gray-700)' }}>
+                        💵 Income
+                      </span>
                     </label>
                   </div>
                 </div>
@@ -616,27 +755,43 @@ export default function CategoryManager({
       {/* 3. DELETE CONFIRMATION MODAL */}
       {/* ===================================================================== */}
       {deletingCategory && (
-        <div className="modal-overlay" onClick={() => setDeletingCategory(null)}>
+        <div className="modal-backdrop" onClick={() => !isSubmitting && setDeletingCategory(null)}>
           <div
-            className="modal-container"
+            className="modal-dialog"
             style={{ maxWidth: 480 }}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="modal-header">
-              <div className="modal-title">
-                <span className="modal-icon" style={{ color: '#ef4444' }}>⚠️</span>
-                <h3>Delete Category</h3>
-              </div>
+              <h2>
+                <span style={{ color: 'var(--danger)' }}>⚠️</span> Delete Category
+              </h2>
               <button
                 type="button"
                 className="modal-close-btn"
-                onClick={() => setDeletingCategory(null)}
+                onClick={() => !isSubmitting && setDeletingCategory(null)}
+                aria-label="Close"
               >
-                ✕
+                &times;
               </button>
             </div>
 
             <div className="modal-body">
+              {deleteError && (
+                <div
+                  style={{
+                    padding: '10px 14px',
+                    background: '#fef2f2',
+                    border: '1px solid #fecaca',
+                    borderRadius: 'var(--radius-sm, 6px)',
+                    color: 'var(--danger-700, #b91c1c)',
+                    fontSize: 13,
+                    marginBottom: 16
+                  }}
+                >
+                  ⚠️ {deleteError}
+                </div>
+              )}
+
               <p style={{ fontSize: 14, color: 'var(--gray-800)', margin: '0 0 12px 0' }}>
                 Are you sure you want to delete the category{' '}
                 <strong>"{deletingCategory.name}"</strong>?
@@ -655,9 +810,17 @@ export default function CategoryManager({
               >
                 <strong>ℹ️ Safe Deletion Policy:</strong>
                 <div style={{ marginTop: 4 }}>
-                  Any transactions currently linked to <em>"{deletingCategory.name}"</em> will
-                  not be lost. They will be automatically reassigned to the default{' '}
-                  <strong>"Uncategorised"</strong> category.
+                  {getTxCountForCategory(deletingCategory) > 0 ? (
+                    <span>
+                      This category is currently linked to <strong>{getTxCountForCategory(deletingCategory)} transaction(s)</strong>.
+                      They will not be deleted; instead, they will be safely reassigned to{' '}
+                      <strong>"{deletingCategory.type === 'Income' ? 'Uncategorised Income' : 'Uncategorised'}"</strong>.
+                    </span>
+                  ) : (
+                    <span>
+                      Any transactions linked to <em>"{deletingCategory.name}"</em> will be safely reassigned to the default fallback category so no financial records are lost.
+                    </span>
+                  )}
                 </div>
               </div>
             </div>
